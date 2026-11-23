@@ -3,7 +3,7 @@ name = "zephyra-video"
 version = "0.1.0"
 edition = "2021"
 description = "Video decoding shaped after Chromium's media pipeline: VideoDecoder, DecoderSelector, H.264 bitstream parsing, DXVA2 hardware decode, vendored uavs3d (AVS3), dav1d (AV1), libvpx (VP8/VP9), libde265 (HEVC), OpenH264 (H.264), xevd (EVC), vvdec (VVC), libtheora (Theora), libjpeg-turbo (MJPEG); audio: PCM, minimp3 (MP3), libopus, libvorbis, libFLAC"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 rust-version = "1.87"
 publish = false
 

@@ -84,6 +84,13 @@
 // 必须排在 audio / dynamic_loader 之前：那两个模块会用这里定义的宏。
 include!("codec_registry.rs");
 
+// Allow the exact-value mutation-killer tests (kept under tests/unit/ like the
+// other unit test files) to refer to this crate by its public name while being
+// compiled as part of the library test binary. Building a single test target
+// keeps mutation-test rebuilds fast.
+#[cfg(test)]
+extern crate self as zephyra_video;
+
 pub mod audio;
 pub mod buffer;
 pub mod codec;
@@ -125,3 +132,10 @@ pub use frame::{
 pub use geometry::{Rect, Size};
 pub use selector::{select_decoder_priority, DecoderPriority, DecoderSelector};
 pub use status::{ok, DecoderStatus, DecoderStatusCode};
+
+#[cfg(test)]
+#[path = "../tests/unit/mutation_killers.rs"]
+mod mutation_killers;
+#[cfg(test)]
+#[path = "../tests/unit/mutation_killers2.rs"]
+mod mutation_killers2;

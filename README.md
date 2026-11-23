@@ -148,7 +148,7 @@ cargo test --all-features
 
 ## 许可证
 
-本库自己的 Rust 代码是 **MIT OR Apache-2.0**（见 `LICENSE-MIT` / `LICENSE-APACHE`）。
+本库自己的 Rust 代码采用 **Apache-2.0 license**，全文见 https://www.apache.org/licenses/LICENSE-2.0.txt（仓库内副本：LICENSE）。
 
 vendored 的 C/C++ 代码各有许可证，`native/` 下各目录保留了原始
 `COPYING` / `LICENSE` / `PATENTS` 与源文件的版权头：
