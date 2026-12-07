@@ -81,6 +81,57 @@ impl PartialEq for NativeResourceOwner {
 
 impl Eq for NativeResourceOwner {}
 
+/// 帧销毁观察器：最后一个帧克隆被丢弃时，回调**恰好触发一次**。
+///
+/// 对应 Chromium `VideoFrame::AddDestructionObserver()` + `WrapVideoFrame()`：
+/// 池把真正的分配放进观察器闭包里，交给调用方的只是共享同一块分配的包装帧；
+/// 包装帧消失后，观察器才能把分配还给池。
+///
+/// 用 `Arc<ReleaseOnDrop>` 而不是给每个 `VideoFrame` 克隆各存一个回调：
+/// 那样第一次克隆析构就归还，而别的克隆还在读像素 —— 正是要避免的悬空复用。
+#[derive(Clone)]
+pub struct FrameReleaseObserver {
+    inner: Arc<ReleaseOnDrop>,
+}
+
+struct ReleaseOnDrop {
+    // FnOnce：析构时恰好调用一次；用 Option 才能在 &mut self 的 drop 里取走它。
+    callback: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        if let Some(callback) = self.callback.take() {
+            callback();
+        }
+    }
+}
+
+impl FrameReleaseObserver {
+    /// 造一个观察器；`callback` 在最后一个持有它的帧克隆析构时触发一次。
+    pub fn new<F>(callback: F) -> Self
+    where
+        F: FnOnce() + Send + Sync + 'static,
+    {
+        Self {
+            inner: Arc::new(ReleaseOnDrop {
+                callback: Some(Box::new(callback)),
+            }),
+        }
+    }
+
+    /// 当前共享这个观察器的帧克隆数（最后一个归零时回调触发）。
+    pub fn clone_count(&self) -> usize {
+        Arc::strong_count(&self.inner)
+    }
+}
+
+impl std::fmt::Debug for FrameReleaseObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FrameReleaseObserver")
+    }
+}
+
 /// 像素格式。判别值与 Chromium `VideoPixelFormat` 对齐。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]
@@ -500,7 +551,7 @@ impl VideoPlane {
 }
 
 /// 解码出来的一帧。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct VideoFrame {
     format: VideoPixelFormat,
     coded_size: Size,
@@ -512,6 +563,41 @@ pub struct VideoFrame {
     duration: i64,
     /// 原生资源的持有者（CPU 帧没有）。
     native_owner: Option<NativeResourceOwner>,
+    /// 帧池的归还观察器。属于"谁在持有这帧"，不属于帧的像素与时间内容，
+    /// 因此不参与相等性比较；克隆共享同一个观察器，最后一个克隆析构才触发。
+    release_observer: Option<FrameReleaseObserver>,
+}
+
+impl PartialEq for VideoFrame {
+    fn eq(&self, other: &Self) -> bool {
+        self.format == other.format
+            && self.coded_size == other.coded_size
+            && self.visible_rect == other.visible_rect
+            && self.natural_size == other.natural_size
+            && self.layout == other.layout
+            && self.planes == other.planes
+            && self.timestamp == other.timestamp
+            && self.duration == other.duration
+            && self.native_owner == other.native_owner
+    }
+}
+
+impl Eq for VideoFrame {}
+
+impl std::fmt::Debug for VideoFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoFrame")
+            .field("format", &self.format)
+            .field("coded_size", &self.coded_size)
+            .field("visible_rect", &self.visible_rect)
+            .field("natural_size", &self.natural_size)
+            .field("planes", &self.planes)
+            .field("timestamp", &self.timestamp)
+            .field("duration", &self.duration)
+            .field("native_owner", &self.native_owner)
+            .field("has_release_observer", &self.release_observer.is_some())
+            .finish()
+    }
 }
 
 impl VideoFrame {
@@ -556,6 +642,7 @@ impl VideoFrame {
             timestamp,
             duration,
             native_owner: None,
+            release_observer: None,
         })
     }
 
@@ -619,6 +706,7 @@ impl VideoFrame {
             timestamp,
             duration,
             native_owner: None,
+            release_observer: None,
         })
     }
 
@@ -651,6 +739,74 @@ impl VideoFrame {
         self.duration
     }
 
+    // ---- 池友好接口（WP3，对齐 Chromium `VideoFramePool` 的复用契约） ----
+
+    /// 本帧的分配是否与给定参数"同一块"（对应 Chromium `IsSameAllocation`）。
+    ///
+    /// 命中即可复用：只换时间戳、清元数据，不重新分配平面。Chromium 会先把
+    /// coded_size 按格式对齐再比（对齐是分配的一部分）；本 crate 的
+    /// [`VideoFrameLayout::create`] 不引入对齐，因此直接比传入的 coded_size。
+    /// 同时比较 visible/natural 尺寸 —— 它们属于分配身份，不是可变元数据。
+    pub fn is_same_allocation(
+        &self,
+        format: VideoPixelFormat,
+        coded_size: Size,
+        visible_rect: Rect,
+        natural_size: Size,
+    ) -> bool {
+        self.format == format
+            && self.coded_size == coded_size
+            && self.visible_rect == visible_rect
+            && self.natural_size == natural_size
+    }
+
+    /// 只改呈现时间戳，不动平面、布局、资源持有者（对齐
+    /// `video_frame_pool.cc:100` 的 `set_timestamp()`）。
+    pub fn set_timestamp(&mut self, timestamp: i64) {
+        self.timestamp = timestamp;
+    }
+
+    /// 设置时长。池复用会先 `clear_metadata()` 把时长清零，
+    /// 调用方若要保留时长必须显式重设。
+    pub fn set_duration(&mut self, duration: i64) {
+        self.duration = duration;
+    }
+
+    /// 清帧级元数据（对齐 `video_frame_pool.cc:101` 的 `clear_metadata()`）。
+    ///
+    /// 本 crate 的帧模型里只有 `duration` 属于"用完就该清掉"的元数据：
+    /// 没有色彩空间 / HDR / 旋转字段（那些在 `VideoDecoderConfig` 上）。
+    /// `native_owner` 属于**分配身份**而不是元数据，绝不能清 —— 否则平面里的
+    /// 裸句柄会在帧还活着时失去持有者，变成一个不会立刻崩的悬空资源。
+    pub fn clear_metadata(&mut self) {
+        self.duration = 0;
+    }
+
+    /// 第一个 CPU 平面的分配地址（仅作身份/零拷贝断言用）。
+    ///
+    /// 对应池测试里"同一块分配"的判据：复用前后地址相同即未重新分配。
+    /// 原生帧返回 `None`。地址只在帧活着时有意义，不要跨帧保存。
+    pub fn cpu_allocation_address(&self) -> Option<usize> {
+        self.planes
+            .first()
+            .and_then(VideoPlane::cpu_arc)
+            .map(|arc| Arc::as_ptr(arc) as *const u8 as usize)
+    }
+
+    /// 给帧装上归还观察器，返回 `self` 方便链式构造。
+    ///
+    /// 池的包装帧用它在"最后一个克隆被丢弃"时把真实分配还回池；
+    /// 观察者闭包通常只持有池的 `Weak`，不会让池无法析构。
+    pub fn with_release_observer(mut self, observer: FrameReleaseObserver) -> Self {
+        self.release_observer = Some(observer);
+        self
+    }
+
+    /// 是否带归还观察器（供池与测试查询，不改变任何行为）。
+    pub fn has_release_observer(&self) -> bool {
+        self.release_observer.is_some()
+    }
+
     /// 该帧是否完全在系统内存里。
     pub fn is_cpu(&self) -> bool {
         self.planes.iter().all(VideoPlane::is_cpu)
@@ -665,3 +821,127 @@ impl VideoFrame {
 #[cfg(test)]
 #[path = "../tests/unit/frame_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod pool_api_tests {
+    //! WP3：池复用所需的最小帧接口。这里只测帧自身，不依赖任何池。
+
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn sample_frame(format: VideoPixelFormat, size: Size, timestamp: i64) -> VideoFrame {
+        let width = size.width as usize;
+        let height = size.height as usize;
+        let chroma_width = width.div_ceil(2);
+        let chroma_height = height.div_ceil(2);
+        let planes: Vec<Vec<u8>> = match format {
+            VideoPixelFormat::I420 => vec![
+                vec![1u8; width * height],
+                vec![2u8; chroma_width * chroma_height],
+                vec![3u8; chroma_width * chroma_height],
+            ],
+            VideoPixelFormat::NV12 => vec![
+                vec![1u8; width * height],
+                // 交错 UV：一行两个字节，行数是亮度的一半。
+                vec![2u8; chroma_width * 2 * chroma_height],
+            ],
+            _ => panic!("sample_frame only builds I420 / NV12"),
+        };
+        VideoFrame::from_cpu(
+            format,
+            size,
+            Rect::new(0, 0, size.width, size.height),
+            size,
+            planes,
+            timestamp,
+            33,
+        )
+        .expect("sample frame")
+    }
+
+    #[test]
+    fn is_same_allocation_compares_allocation_geometry() {
+        let frame = sample_frame(VideoPixelFormat::NV12, Size::new(16, 8), 0);
+        let rect = Rect::new(0, 0, 16, 8);
+        assert!(frame.is_same_allocation(
+            VideoPixelFormat::NV12,
+            Size::new(16, 8),
+            rect,
+            Size::new(16, 8)
+        ));
+        assert!(!frame.is_same_allocation(
+            VideoPixelFormat::I420,
+            Size::new(16, 8),
+            rect,
+            Size::new(16, 8)
+        ));
+        assert!(!frame.is_same_allocation(
+            VideoPixelFormat::NV12,
+            Size::new(32, 8),
+            rect,
+            Size::new(16, 8)
+        ));
+        assert!(!frame.is_same_allocation(
+            VideoPixelFormat::NV12,
+            Size::new(16, 8),
+            Rect::new(1, 0, 16, 8),
+            Size::new(16, 8)
+        ));
+        assert!(!frame.is_same_allocation(
+            VideoPixelFormat::NV12,
+            Size::new(16, 8),
+            rect,
+            Size::new(8, 8)
+        ));
+    }
+
+    #[test]
+    fn timestamp_and_metadata_edits_leave_the_allocation_untouched() {
+        let mut frame = sample_frame(VideoPixelFormat::NV12, Size::new(16, 8), 7);
+        let address = frame.cpu_allocation_address();
+        let planes = frame.planes().to_vec();
+        assert_eq!(frame.timestamp(), 7);
+        assert_eq!(frame.duration(), 33);
+
+        frame.set_timestamp(99);
+        frame.clear_metadata();
+        assert_eq!(frame.timestamp(), 99);
+        assert_eq!(frame.duration(), 0);
+        frame.set_duration(41);
+        assert_eq!(frame.duration(), 41);
+        // 平面与地址都没动：池命中的"改时间戳、清元数据"不会复制一个字节。
+        assert_eq!(frame.cpu_allocation_address(), address);
+        assert_eq!(frame.planes(), &planes[..]);
+    }
+
+    #[test]
+    fn release_observer_fires_once_after_the_last_frame_clone_drops() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let observer = FrameReleaseObserver::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let frame = sample_frame(VideoPixelFormat::NV12, Size::new(16, 8), 0)
+            .with_release_observer(observer);
+        assert!(frame.has_release_observer());
+
+        let clone = frame.clone();
+        drop(frame);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "one clone is still alive");
+        drop(clone);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "last clone fires exactly once"
+        );
+    }
+
+    #[test]
+    fn frame_equality_ignores_the_release_observer() {
+        let plain = sample_frame(VideoPixelFormat::NV12, Size::new(16, 8), 0);
+        let observed = plain
+            .clone()
+            .with_release_observer(FrameReleaseObserver::new(|| {}));
+        assert_eq!(plain, observed);
+    }
+}
