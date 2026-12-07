@@ -1,6 +1,8 @@
 #
 # Makefile for Microsoft Visual Studio 2003
 #
+# ../extra/ 只提供 win32cond.c/.h（见下方 objects）。getopt.c / getopt_long.c /
+# getopt.h 是上游遗留的命令行辅助文件，未列入本构建，也不是解码库的依赖。
 CFLAGS=/I..\extra /I.. /I.
 CC=cl /nologo
 LINK=link /nologo /subsystem:console

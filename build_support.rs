@@ -57,6 +57,33 @@ mod dynamic {
             .to_path_buf()
     }
 
+    /// 从 Rust target 推导 link.exe / MSVC 库目录用的架构名。
+    /// 旧代码写死 `/MACHINE:X64` 和 `lib\x64` —— 交叉编译/32 位目标会链接失败。
+    fn target_arch() -> String {
+        let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+        match arch.as_str() {
+            "x86_64" => "x64",
+            "x86" => "x86",
+            "aarch64" => "arm64",
+            "arm" => "arm",
+            "" => "x64",
+            other => other,
+        }
+        .to_string()
+    }
+
+    /// 锁文件守卫：成功或 panic 都先关 fd 再删锁，避免留下死锁文件。
+    struct ManifestLock {
+        path: PathBuf,
+        file: Option<std::fs::File>,
+    }
+    impl Drop for ManifestLock {
+        fn drop(&mut self) {
+            self.file.take();
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
     pub fn link_shared(name: &str, objects: &[PathBuf], exports: &[&str], compiler: &Path) {
         let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
         let profile = profile_dir();
@@ -80,9 +107,10 @@ mod dynamic {
                 .parent()
                 .expect("cl.exe 应有父目录")
                 .join("link.exe");
+            let arch = target_arch();
             let mut c = Command::new(linker);
             c.arg("/DLL")
-                .arg("/MACHINE:X64")
+                .arg(format!("/MACHINE:{arch}"))
                 .arg("/NOLOGO")
                 .arg(format!(
                     "/OUT:{}",
@@ -130,17 +158,6 @@ mod dynamic {
         } else {
             format!("lib{name}.so")
         };
-        let manifest = profile.join("zephyra_dynamic_libs.txt");
-        let mut existing = std::fs::read_to_string(&manifest).unwrap_or_default();
-        if !existing.lines().any(|l| l == lib_name) {
-            if !existing.is_empty() && !existing.ends_with('\n') {
-                existing.push('\n');
-            }
-            existing.push_str(&lib_name);
-            existing.push('\n');
-            let _ = std::fs::write(&manifest, existing);
-        }
-
         for obj in objects {
             cmd.arg(obj);
         }
@@ -153,34 +170,111 @@ mod dynamic {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+
+        // 链接成功后才登记产物：失败时不能把不存在的 DLL 写进自检清单。
+        // 每个 codec 各有一个 build script 并发写同一份 manifest，必须加锁；
+        // 旧代码无锁 + `let _ = write(...)`，既会丢行也会静默失败。
+        let manifest = profile.join("zephyra_dynamic_libs.txt");
+        let lock_path = profile.join("zephyra_dynamic_libs.lock");
+        let mut lock_file = None;
+        for _ in 0..200 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(f) => {
+                    lock_file = Some(f);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // 上次构建若被强杀会留下陈旧锁：超过 60s 就清掉。
+                    if let Ok(meta) = std::fs::metadata(&lock_path) {
+                        if meta
+                            .modified()
+                            .map(|t| t.elapsed())
+                            .map(|age| age > std::time::Duration::from_secs(60))
+                            .unwrap_or(false)
+                        {
+                            let _ = std::fs::remove_file(&lock_path);
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("打开 manifest 锁 {} 失败: {e}", lock_path.display()),
+            }
+        }
+        let mut guard = ManifestLock {
+            path: lock_path,
+            file: lock_file,
+        };
+        if guard.file.is_none() {
+            panic!("获取 manifest 锁超时：{}", guard.path.display());
+        }
+        let mut existing = match std::fs::read_to_string(&manifest) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => panic!("读取 manifest {} 失败: {e}", manifest.display()),
+        };
+        if !existing.lines().any(|l| l == lib_name) {
+            if !existing.is_empty() && !existing.ends_with('\n') {
+                existing.push('\n');
+            }
+            existing.push_str(&lib_name);
+            existing.push('\n');
+            std::fs::write(&manifest, existing)
+                .unwrap_or_else(|e| panic!("写入 manifest {} 失败: {e}", manifest.display()));
+        }
+        drop(guard);
     }
 
     /// build script 的 PATH/LIB 没继承 vcvars，需自己推导出 SDK 库目录。
     fn msvc_lib_paths(compiler: &Path) -> Vec<String> {
         let mut out = Vec::new();
+        let arch = target_arch();
         // cl.exe: ...\VC\Tools\MSVC\<ver>\bin\Hostx64\x64\cl.exe
         // ancestors: 0=cl.exe, 1=x64, 2=Hostx64, 3=bin, 4=<MSVC 版本目录>
         if let Some(msvc_ver) = compiler.ancestors().nth(4) {
             out.push(format!(
                 "/LIBPATH:{}",
-                msvc_ver.join("lib").join("x64").display()
+                msvc_ver.join("lib").join(&arch).display()
             ));
         }
-        let sdk_root = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\Lib");
-        if let Ok(rd) = std::fs::read_dir(&sdk_root) {
-            let mut versions: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            versions.sort();
-            if let Some(v) = versions.last() {
-                out.push(format!("/LIBPATH:{}", v.join("um").join("x64").display()));
-                out.push(format!("/LIBPATH:{}", v.join("ucrt").join("x64").display()));
+        if let Some(kits) = super::windows_kits_dir() {
+            if let Some(version) = super::latest_subdir(&kits.join("Lib")) {
+                out.push(format!(
+                    "/LIBPATH:{}",
+                    version.join("um").join(&arch).display()
+                ));
+                out.push(format!(
+                    "/LIBPATH:{}",
+                    version.join("ucrt").join(&arch).display()
+                ));
             }
         }
         out
     }
+}
+
+/// Windows Kits 根目录：从 Program Files 环境变量推导，按十进制主版本号
+/// 选最高的一版 —— 不再写死盘符、`C:` 路径和 `10` 这个版本字面量。
+pub fn windows_kits_dir() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let pf = std::env::var("ProgramFiles(x86)")
+        .or_else(|_| std::env::var("ProgramFiles"))
+        .unwrap_or_else(|_| r"C:\Program Files (x86)".into());
+    let kits = PathBuf::from(pf).join("Windows Kits");
+    let major = |p: &PathBuf| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(0)
+    };
+    std::fs::read_dir(&kits)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir() && major(p) > 0)
+        .max_by_key(|p| major(p))
 }
 
 #[cfg(any(
@@ -200,8 +294,6 @@ mod dynamic {
     feature = "flac"
 ))]
 pub fn msvc_system_includes() -> Vec<std::path::PathBuf> {
-    use std::path::PathBuf;
-
     let mut out = Vec::new();
 
     // cl.exe 在 <MSVC>\bin\HostX64\x64\cl.exe：往上四级是 <MSVC>。
@@ -215,15 +307,13 @@ pub fn msvc_system_includes() -> Vec<std::path::PathBuf> {
         out.push(crt);
     }
 
-    let pf = std::env::var("ProgramFiles(x86)")
-        .or_else(|_| std::env::var("ProgramFiles"))
-        .unwrap_or_else(|_| r"C:\Program Files (x86)".into());
-    let kits = PathBuf::from(pf).join("Windows Kits").join("10");
-    if let Some(version) = latest_subdir(&kits.join("Include")) {
-        for sub in ["ucrt", "um", "shared", "winrt", "cppwinrt"] {
-            let dir = version.join(sub);
-            if dir.is_dir() {
-                out.push(dir);
+    if let Some(kits) = windows_kits_dir() {
+        if let Some(version) = latest_subdir(&kits.join("Include")) {
+            for sub in ["ucrt", "um", "shared", "winrt", "cppwinrt"] {
+                let dir = version.join(sub);
+                if dir.is_dir() {
+                    out.push(dir);
+                }
             }
         }
     }

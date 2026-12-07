@@ -42,18 +42,61 @@ macro_rules! build_support_decl {
 }
 zephyra_build_units!(build_support_decl);
 
-/// CLI 通过 ZEPHYRA_LINK_MODE 选模式；显式 feature 也可打开。
+/// 链接模式的**唯一来源**是 `dynamic` Cargo feature。
+///
+/// `src/macros.rs` 的 `codec_api!` / `check_lib!` 由 `#[cfg(feature = "dynamic")]`
+/// 决定生成运行时 dlopen 包装还是 `extern "C"` 声明；build script 必须跟随同一个
+/// 开关。旧代码还把 `ZEPHYRA_LINK_MODE` 当开关，CLI 默认把它设成 `dynamic`，
+/// 而 crate 默认 `default=[]` ⇒ 编出了 DLL 却不发 `rustc-link-lib`、Rust 侧仍是
+/// 静态 `extern "C"` ⇒ 符号/库错配。
+///
+/// `ZEPHYRA_LINK_MODE` 现在只作**诊断信号**：不一致时告警，不改变链接模式。
 #[allow(dead_code)]
 fn dynamic_mode() -> bool {
-    cfg!(feature = "dynamic")
-        || std::env::var("ZEPHYRA_LINK_MODE")
-            .map(|v| v == "dynamic")
-            .unwrap_or(false)
+    link_mode_from_feature(cfg!(feature = "dynamic"))
+}
+
+/// 可测试的纯函数：feature 是唯一输入，环境变量不参与决策。
+#[allow(dead_code)]
+fn link_mode_from_feature(feature_dynamic: bool) -> bool {
+    feature_dynamic
+}
+
+/// 环境变量与实际模式不一致时给出明确指引（只告警，不静默改行为）。
+#[allow(dead_code)]
+fn check_link_mode_hint() {
+    if let Ok(hint) = std::env::var("ZEPHYRA_LINK_MODE") {
+        let hint = hint.trim().to_ascii_lowercase();
+        let actual = if dynamic_mode() { "dynamic" } else { "static" };
+        if !hint.is_empty() && hint != actual {
+            println!(
+                "cargo:warning=ZEPHYRA_LINK_MODE={hint} 与 zephyra-video 的 `dynamic` feature 不一致；实际链接模式由 feature 决定（{actual}）。请启用/关闭 `zephyra-video/dynamic` feature 来切换。"
+            );
+        }
+    }
 }
 
 fn main() {
+    // 显式 `rerun-if-changed` 列表会关掉 Cargo 的默认重跑探测；链接提示变化
+    // 也要重跑，否则告警会停留在上一次的状态（切模式复用陈旧产物的根源）。
+    println!("cargo:rerun-if-env-changed=ZEPHYRA_LINK_MODE");
+    check_link_mode_hint();
     // 构建哪几个单元由 codecs.rs 的 zephyra_build_units! 表决定。
     dispatch_builds();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 链接模式只跟 feature 走：env 不能再把 build script 与
+    /// `#[cfg(not(feature = "dynamic"))] extern "C"` 拆成两套判断。
+    #[test]
+    fn link_mode_follows_feature_only() {
+        assert!(link_mode_from_feature(true));
+        assert!(!link_mode_from_feature(false));
+        assert_eq!(dynamic_mode(), cfg!(feature = "dynamic"));
+    }
 }
 
 #[cfg(feature = "uavs3d")]
@@ -151,7 +194,11 @@ fn build_av1() {
     };
 
     let mut build = cc::Build::new();
+    // 生成的 template wrapper 用相对 crate 根的 `#include "native/dav1d/..."`，
+    // 因此要有一个指向 crate 根的 -I；把 checkout 的绝对路径写进生成文件会让
+    // 产物绑定机器/目录，换台机器或换个目录就编不过。
     build
+        .include(".")
         .include(root.join(&config))
         .include(root.join("libdav1d"))
         .include(root.join("libdav1d/include"))
@@ -200,24 +247,19 @@ fn build_av1() {
         .join("dav1d_templates");
     std::fs::create_dir_all(&generated).expect("create dav1d template dir");
     for source in &templates {
-        // 不能用 canonicalize()：Windows 上它返回 \\?\ 前缀路径，cl.exe 的
-        // #include 认不了。用 cwd + 相对路径拼一个普通绝对路径。
-        let original = std::env::current_dir()
-            .expect("cwd")
-            .join(root)
-            .join(source);
         let name = std::path::Path::new(source)
             .file_stem()
             .expect("template has a filename")
             .to_string_lossy();
+        // 不能用 canonicalize()/current_dir() 拼绝对路径：那会把它写进
+        // OUT_DIR 的生成文件。build script 的 cwd 就是 crate 根，配合上面的
+        // `.include(".")`，相对路径即可解析；产物不再依赖 checkout 位置。
+        let original = root.join(source).to_string_lossy().replace('\\', "/");
         for bitdepth in [8, 16] {
             let wrapper = generated.join(format!("{name}_{bitdepth}.c"));
             std::fs::write(
                 &wrapper,
-                format!(
-                    "#define BITDEPTH {bitdepth}\n#include {:?}\n",
-                    original.to_string_lossy().replace('\\', "/")
-                ),
+                format!("#define BITDEPTH {bitdepth}\n#include \"{original}\"\n"),
             )
             .expect("write dav1d template wrapper");
             build.file(wrapper);

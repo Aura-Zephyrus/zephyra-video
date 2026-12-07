@@ -108,6 +108,8 @@ if ENABLE_ARM_OPT
   libde265_la_LIBADD += arm/libde265_arm.la
 endif
 
+# ../extra/getopt.c / getopt_long.c / getopt.h 是上游遗留的命令行辅助文件，
+# 未加入任何 SOURCES（解码库不解析命令行参数）；../extra/ 下只有 win32cond 是构建输入。
 if MINGW
   libde265_la_SOURCES += ../extra/win32cond.c ../extra/win32cond.h
   libde265_la_LDFLAGS += -no-undefined -static-libgcc -static-libstdc++

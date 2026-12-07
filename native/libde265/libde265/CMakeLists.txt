@@ -82,6 +82,10 @@ set (libde265_public_headers
   ${CMAKE_CURRENT_BINARY_DIR}/de265-version.h
 )
 
+# `../extra/` 里只有 win32cond.c/.h 是构建输入（下面 MSVC/MINGW 分支）。
+# getopt.c / getopt_long.c / getopt.h 是上游遗留的命令行解析辅助文件，
+# 没有任何 target 引用、也不进 libde265_sources —— 解码库不解析命令行参数。
+# 别把它们加进构建；保留纯属 vendored 源码的完整性。
 if(MSVC OR MINGW)
   set (libde265_sources
     ${libde265_sources}
