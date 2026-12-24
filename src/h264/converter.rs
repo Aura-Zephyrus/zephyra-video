@@ -17,7 +17,7 @@
 //! （`00 00 00 01`），其余用三字节（`00 00 01`）。
 //! 「访问单元的第一个」是**跨包**记录的 —— 转换器持有这个状态。
 
-use super::nal::{AvcDecoderConfigurationRecord, H264Nalu, NalUnitType};
+use super::nal::{AvcDecoderConfigurationRecord, NalUnitType};
 
 /// 三字节起始码。
 pub const START_CODE_PREFIX: [u8; 3] = [0, 0, 1];
@@ -83,12 +83,20 @@ impl H264ToAnnexBConverter {
     ///
     /// 参数集（SPS / PPS）会被写进**第一个**转换后的包的开头 ——
     /// 与 Chromium 一致（`ConvertAVCDecoderConfigToByteStream`）。
+    ///
+    /// 直接把包里的 NAL 切片写进输出，不为每个 NAL 建中间 `Vec`（旧路径
+    /// 每个 NAL 拷两次：先 `to_vec()` 再写进输出）。
     pub fn convert(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
         if packet.is_empty() {
             return None;
         }
+        let width = self.config.nal_unit_length_size;
+        // 先只校验分帧、不写任何状态：格式错误时参数集也不能被写出去
+        // （与旧的「先 split 成功再写参数集」行为一致）。
+        if !avcc_is_well_formed(packet, width) {
+            return None;
+        }
         let mut output: Vec<u8> = Vec::with_capacity(packet.len() + 64);
-        let mut nal_units = self.split_avcc(packet)?;
         if !self.configuration_processed {
             // 参数集放在最前面。
             for sps in &self.config.sps_list {
@@ -100,30 +108,8 @@ impl H264ToAnnexBConverter {
             self.configuration_processed = true;
         }
         let mut first_in_au = self.first_nal_unit_in_access_unit;
-        for nal in nal_units.drain(..) {
-            // Chromium 的规则（`h264_to_annex_b_bitstream_converter.cc`）：
-            // **访问单元的第一个 NAL 用四字节起始码**，其余用三字节。
-            // 而「访问单元边界 NAL」（SPS / PPS / SEI / AUD …）**自己**就是
-            // 一个访问单元的开始 —— 它拿四字节起始码，**它后面那个** NAL
-            // 拿三字节。
-            let is_boundary = is_access_unit_boundary_nal(nal.nal_unit_type);
-            let start_code_len = if first_in_au || is_boundary { 4 } else { 3 };
-            first_in_au = false;
-            write_nal_with_start_code(&mut output, &nal.data, start_code_len);
-        }
-        self.first_nal_unit_in_access_unit = first_in_au;
-        Some(output)
-    }
-
-    /// 把 AVCC 包切成 NAL 单元（长度前缀 → 完整 NAL，含头字节）。
-    fn split_avcc(&self, packet: &[u8]) -> Option<Vec<H264Nalu>> {
-        let width = self.config.nal_unit_length_size;
-        let mut out = Vec::new();
         let mut offset = 0usize;
         while offset < packet.len() {
-            if offset + width > packet.len() {
-                return None;
-            }
             let mut length = 0usize;
             for i in 0..width {
                 length = (length << 8) | usize::from(packet[offset + i]);
@@ -133,23 +119,54 @@ impl H264ToAnnexBConverter {
                 // 没有更多数据了。
                 break;
             }
-            if offset + length > packet.len() {
-                return None;
-            }
             let data = &packet[offset..offset + length];
             offset += length;
-            let nal_type = NalUnitType::from_byte(data[0]);
-            if should_skip_nal_unit(length, nal_type) {
+            let nal_unit_type = NalUnitType::from_byte(data[0]);
+            if should_skip_nal_unit(length, nal_unit_type) {
                 continue;
             }
-            out.push(H264Nalu {
-                nal_ref_idc: (data[0] >> 5) & 0x03,
-                nal_unit_type: nal_type,
-                data: data.to_vec(),
-            });
+            // Chromium 的规则（`h264_to_annex_b_bitstream_converter.cc`）：
+            // **访问单元的第一个 NAL 用四字节起始码**，其余用三字节。
+            // 而「访问单元边界 NAL」（SPS / PPS / SEI / AUD …）**自己**就是
+            // 一个访问单元的开始 —— 它拿四字节起始码，**它后面那个** NAL
+            // 拿三字节。
+            let start_code_len = if first_in_au || is_access_unit_boundary_nal(nal_unit_type) {
+                4
+            } else {
+                3
+            };
+            first_in_au = false;
+            write_nal_with_start_code(&mut output, data, start_code_len);
         }
-        Some(out)
+        self.first_nal_unit_in_access_unit = first_in_au;
+        Some(output)
     }
+}
+
+/// AVCC 分帧是否完整：逐个长度前缀走一遍，不复制任何数据。
+///
+/// 判定条件与旧 `split_avcc` 完全一致（长度前缀截断、NAL 越界都是 `false`；
+/// 长度为 0 表示剩余数据不再是 NAL，视为合法结束）。
+fn avcc_is_well_formed(packet: &[u8], width: usize) -> bool {
+    let mut offset = 0usize;
+    while offset < packet.len() {
+        if offset + width > packet.len() {
+            return false;
+        }
+        let mut length = 0usize;
+        for i in 0..width {
+            length = (length << 8) | usize::from(packet[offset + i]);
+        }
+        offset += width;
+        if length == 0 {
+            break;
+        }
+        if offset + length > packet.len() {
+            return false;
+        }
+        offset += length;
+    }
+    true
 }
 
 /// 写一个 NAL（含起始码）。

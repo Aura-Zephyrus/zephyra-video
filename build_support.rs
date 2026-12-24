@@ -192,9 +192,9 @@ mod dynamic {
                     if let Ok(meta) = std::fs::metadata(&lock_path) {
                         if meta
                             .modified()
-                            .map(|t| t.elapsed())
-                            .map(|age| age > std::time::Duration::from_secs(60))
-                            .unwrap_or(false)
+                            .ok()
+                            .and_then(|t| t.elapsed().ok())
+                            .is_some_and(|age| age > std::time::Duration::from_secs(60))
                         {
                             let _ = std::fs::remove_file(&lock_path);
                         }
@@ -204,7 +204,7 @@ mod dynamic {
                 Err(e) => panic!("打开 manifest 锁 {} 失败: {e}", lock_path.display()),
             }
         }
-        let mut guard = ManifestLock {
+        let guard = ManifestLock {
             path: lock_path,
             file: lock_file,
         };
